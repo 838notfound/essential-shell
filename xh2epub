@@ -180,3 +180,4 @@ rm -f "$OUT_ABS"
 )
 
 echo "Created: $OUT_ABS (Title: \"$TITLE\", Lang: \"$LANG\")"
+epubcheck "$OUT_ABS"
