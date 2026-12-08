@@ -1,0 +1,182 @@
+#!/bin/sh
+set -e
+
+if [ -z "$1" ]; then
+  echo "Usage: $0 <input.xhtml> [output.epub]" >&2
+  exit 1
+fi
+
+INPUT="$1"
+if [ ! -f "$INPUT" ]; then
+  echo "Error: File '$INPUT' not found." >&2
+  exit 1
+fi
+
+BASE_NAME=$(basename "$INPUT")
+BASE_NO_EXT="${BASE_NAME%.*}"
+OUTPUT="${2:-${BASE_NO_EXT}.epub}"
+
+case "$OUTPUT" in
+  /*) OUT_ABS="$OUTPUT" ;;
+  *)  OUT_ABS="$(pwd)/$OUTPUT" ;;
+esac
+
+# Extract <title> and lang attribute
+TITLE=$(sed -n 's/.*<title[^>]*>\(.*\)<\/title>.*/\1/p' "$INPUT" | head -n 1)
+[ -z "$TITLE" ] && TITLE="$BASE_NO_EXT"
+
+LANG=$(sed -n 's/.*lang="\([^"]*\)".*/\1/p' "$INPUT" | head -n 1)
+[ -z "$LANG" ] && LANG="en"
+
+# Generate UUID and UTC timestamp required by EPUB 3.3
+if command -v uuidgen >/dev/null 2>&1; then
+  UUID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+elif [ -r /proc/sys/kernel/random/uuid ]; then
+  UUID=$(cat /proc/sys/kernel/random/uuid)
+else
+  UUID="00000000-0000-4000-8000-$(date +%s)00"
+fi
+MODIFIED=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+TMPDIR=$(mktemp -d)
+trap 'rm -rf "$TMPDIR"' EXIT
+
+mkdir -p "$TMPDIR/META-INF" "$TMPDIR/OEBPS"
+
+# 1. mimetype (must be first in zip, uncompressed, no trailing newline)
+printf "application/epub+zip" > "$TMPDIR/mimetype"
+
+# 2. META-INF/container.xml
+cat << 'EOF' > "$TMPDIR/META-INF/container.xml"
+<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+EOF
+
+# 3. Extract inline <style> into OEBPS/style.css, link it, and fix role="doc-notice"
+awk -v css_out="$TMPDIR/OEBPS/style.css" '
+  BEGIN { in_style = 0 }
+  /<style[^>]*>/ {
+    in_style = 1
+    print "  <link rel=\"stylesheet\" type=\"text/css\" href=\"style.css\" />"
+    sub(/.*<style[^>]*>/, "")
+    if ($0 ~ /<\/style>/) {
+      sub(/<\/style>.*/, "")
+      if (length($0) > 0) print $0 > css_out
+      in_style = 0
+    } else if (length($0) > 0) {
+      print $0 > css_out
+    }
+    next
+  }
+  in_style == 1 {
+    if ($0 ~ /<\/style>/) {
+      sub(/<\/style>.*/, "")
+      if (length($0) > 0) print $0 > css_out
+      in_style = 0
+    } else {
+      print $0 > css_out
+    }
+    next
+  }
+  {
+    gsub(/role="doc-notice"/, "role=\"note\"")
+    print
+  }
+' "$INPUT" > "$TMPDIR/OEBPS/content.xhtml"
+
+CSS_MANIFEST=""
+NAV_CSS_LINK=""
+if [ -s "$TMPDIR/OEBPS/style.css" ]; then
+  printf '\n[hidden] { display: none; }\n' >> "$TMPDIR/OEBPS/style.css"
+  CSS_MANIFEST='    <item id="css" href="style.css" media-type="text/css"/>'
+  NAV_CSS_LINK='  <link rel="stylesheet" type="text/css" href="style.css" />'
+else
+  rm -f "$TMPDIR/OEBPS/style.css"
+fi
+
+# 4. Build EPUB 3.3 Navigation Document (strip disallowed aria-labelledby/role on <nav>)
+TOC_NAV=$(awk '
+  /<nav[^>]*epub:type="toc"/ {
+    in_nav = 1
+    sub(/<nav[^>]*>/, "<nav epub:type=\"toc\" id=\"toc\">")
+  }
+  in_nav == 1 {
+    gsub(/href="#/, "href=\"content.xhtml#")
+    print
+  }
+  in_nav == 1 && /<\/nav>/ { in_nav = 0 }
+' "$INPUT")
+
+if [ -n "$TOC_NAV" ]; then
+  cat << EOF > "$TMPDIR/OEBPS/nav.xhtml"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${LANG}" lang="${LANG}">
+<head>
+  <meta charset="UTF-8" />
+  <title>Table of Contents</title>
+${NAV_CSS_LINK}
+</head>
+<body>
+${TOC_NAV}
+</body>
+</html>
+EOF
+else
+  cat << EOF > "$TMPDIR/OEBPS/nav.xhtml"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${LANG}" lang="${LANG}">
+<head>
+  <meta charset="UTF-8" />
+  <title>Table of Contents</title>
+${NAV_CSS_LINK}
+</head>
+<body>
+  <nav epub:type="toc" id="toc">
+    <h1>Table of Contents</h1>
+    <ol>
+      <li><a href="content.xhtml">${TITLE}</a></li>
+    </ol>
+  </nav>
+</body>
+</html>
+EOF
+fi
+
+# 5. OEBPS/content.opf (EPUB 3.3 compliant)
+cat << EOF > "$TMPDIR/OEBPS/content.opf"
+<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:${UUID}</dc:identifier>
+    <dc:title>${TITLE}</dc:title>
+    <dc:language>${LANG}</dc:language>
+    <meta property="dcterms:modified">${MODIFIED}</meta>
+  </metadata>
+
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="content" href="content.xhtml" media-type="application/xhtml+xml"/>
+${CSS_MANIFEST}
+  </manifest>
+
+  <spine>
+    <itemref idref="content"/>
+  </spine>
+</package>
+EOF
+
+# 6. Package into .epub archive
+rm -f "$OUT_ABS"
+(
+  cd "$TMPDIR"
+  zip -X0q "$OUT_ABS" mimetype
+  zip -Xr9Dq "$OUT_ABS" META-INF OEBPS
+)
+
+echo "Created: $OUT_ABS (Title: \"$TITLE\", Lang: \"$LANG\")"
