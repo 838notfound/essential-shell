@@ -1,0 +1,790 @@
+#!/usr/bin/env bash
+# cda — Interactive teal TUI directory jumper & smart cd replacement
+# Location: ~/.local/bin/cda
+# Setup:    echo 'source ~/.local/bin/cda' >> ~/.bashrc && source ~/.bashrc
+
+# -----------------------------------------------------------------------------
+# ~/.bashrc verification (refuses to run if not added to ~/.bashrc)
+# -----------------------------------------------------------------------------
+_cda_in_bashrc() {
+    local rc="$HOME/.bashrc"
+    [[ -f "$rc" ]] || return 1
+    awk -v home="$HOME" '
+        {
+            sub(/#.*/, "")
+            if ($0 ~ /(^|[[:space:];&|])(source|\.)[[:space:]]+/) {
+                if (index($0, "~/.local/bin/cda") ||
+                    index($0, "$HOME/.local/bin/cda") ||
+                    index($0, "${HOME}/.local/bin/cda") ||
+                    index($0, home "/.local/bin/cda")) {
+                    found = 1
+                    exit
+                }
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$rc"
+}
+
+_cda_prompt_bashrc() {
+    printf '\e[38;5;203mcda\e[0m is not added to \e[38;5;44m~/.bashrc\e[0m yet.\n' >&2
+    printf 'Run this command to enable it:\n\n' >&2
+    printf '  \e[1;38;5;51mecho '\''source ~/.local/bin/cda'\'' >> ~/.bashrc && source ~/.bashrc\e[0m\n\n' >&2
+}
+
+# Block direct execution (subshells cannot change the parent shell's directory)
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    if ! _cda_in_bashrc; then
+        _cda_prompt_bashrc
+    else
+        printf '\e[38;5;44mcda\e[0m is in ~/.bashrc, but not loaded in this shell yet.\n' >&2
+        printf 'Reload your shell:\n\n  \e[1;38;5;51msource ~/.bashrc\e[0m\n\n' >&2
+    fi
+    exit 1
+fi
+
+# Block manual sourcing if not persisted in ~/.bashrc
+if ! _cda_in_bashrc; then
+    _cda_prompt_bashrc
+    return 1
+fi
+
+# -----------------------------------------------------------------------------
+# Configuration & data files
+# -----------------------------------------------------------------------------
+CDA_HIST_FILE="${CDA_HIST_FILE:-$HOME/.cda_history}"
+CDA_FAV_FILE="${CDA_FAV_FILE:-$HOME/.cda_favorites}"
+CDA_MAX_RECENTS="${CDA_MAX_RECENTS:-4}"
+_CDA_LAST_PWD=""
+
+[[ -f "$CDA_HIST_FILE" ]] || : > "$CDA_HIST_FILE"
+[[ -f "$CDA_FAV_FILE" ]]  || : > "$CDA_FAV_FILE"
+
+# -----------------------------------------------------------------------------
+# Directory tracking (prunes redundant ancestor folders like /a and /a/b when
+# /a/b/c is visited, and ignores / since it is listed under Volumes)
+# -----------------------------------------------------------------------------
+_cda_record() {
+    local dir="$1"
+    [[ -z "$dir" || ! -d "$dir" ]] && return 0
+
+    while [[ "$dir" != "/" && "$dir" == */ ]]; do
+        dir="${dir%/}"
+    done
+    [[ "$dir" == "/" ]] && return 0
+
+    local now tmp
+    now=$(date +%s)
+    tmp="${CDA_HIST_FILE}.tmp.$$"
+
+    CDA_DIR="$dir" CDA_NOW="$now" awk '
+        BEGIN {
+            FS = "\t"; OFS = "\t"
+            dir = ENVIRON["CDA_DIR"]
+            now = ENVIRON["CDA_NOW"]
+            dir_prefix = dir "/"
+            found = 0
+            has_child = 0
+        }
+        NF >= 3 {
+            cnt = $1; ts = $2; p = $3
+            if (p == dir) {
+                found = 1
+                print cnt + 1, now, p
+                next
+            }
+            if (index(dir, p "/") == 1) {
+                next
+            }
+            if (index(p, dir_prefix) == 1) {
+                has_child = 1
+            }
+            print cnt, ts, p
+        }
+        END {
+            if (!found && !has_child) {
+                print 1, now, dir
+            }
+        }
+    ' "$CDA_HIST_FILE" > "$tmp" 2>/dev/null && mv -f "$tmp" "$CDA_HIST_FILE" || rm -f "$tmp"
+}
+
+_cda_prompt_hook() {
+    if [[ "$PWD" != "$_CDA_LAST_PWD" ]]; then
+        _CDA_LAST_PWD="$PWD"
+        _cda_record "$PWD"
+    fi
+}
+
+_cda_prune_dead() {
+    local tmp="${CDA_HIST_FILE}.clean.$$"
+    local cnt ts p
+    : > "$tmp"
+    while IFS=$'\t' read -r cnt ts p; do
+        [[ -n "$p" && -d "$p" ]] && printf '%s\t%s\t%s\n' "$cnt" "$ts" "$p" >> "$tmp"
+    done < "$CDA_HIST_FILE"
+    mv -f "$tmp" "$CDA_HIST_FILE"
+}
+
+# -----------------------------------------------------------------------------
+# Interactive TUI (draws to /dev/tty, prints chosen path to stdout)
+# -----------------------------------------------------------------------------
+_cda_tui() {
+    local query="$1"
+    local list_query="$1"
+    local sel=0
+    local status_msg=""
+    local status_kind="info"
+
+    # Teal palette (foreground-only, zero background fills)
+    local C_RST=$'\e[0m'
+    local C_TEAL=$'\e[38;5;37m'       # Primary teal (accents, borders)
+    local C_HI=$'\e[1;38;5;51m'       # Bright bold aqua-teal (active selection)
+    local C_MID=$'\e[38;5;44m'        # Medium teal (input text, active meta)
+    local C_DIM=$'\e[38;5;66m'        # Slate-teal (dividers, hints, metadata)
+    local C_TXT=$'\e[38;5;252m'       # Crisp neutral light text
+    local C_STAR=$'\e[38;5;221m'      # Soft gold for favorite star
+    local C_ERR=$'\e[38;5;203m'       # Soft coral for removals/errors
+
+    local -a ITEMS_PATH=() ITEMS_META=() ITEMS_SEC=()
+    local -a SEC_NAMES=() SEC_ICONS=()
+    local -a VOL_CACHE=()
+    local total_items=0
+
+    local old_stty=""
+    old_stty=$(stty -g </dev/tty 2>/dev/null)
+    _cda_cleanup() {
+        printf '\e[?25h\e[?1049l' >/dev/tty
+        [[ -n "$old_stty" ]] && stty "$old_stty" </dev/tty 2>/dev/null
+    }
+    trap '_cda_cleanup' EXIT
+    trap '_cda_cleanup; exit 130' INT TERM
+
+    stty -echo </dev/tty 2>/dev/null
+    printf '\e[?1049h\e[?25l' >/dev/tty
+
+    _cda_prune_dead
+
+    _cda_load_volumes() {
+        VOL_CACHE=()
+        local target fstype
+        if command -v findmnt >/dev/null 2>&1; then
+            while IFS=$'\t' read -r target fstype; do
+                [[ -z "$target" || ! -d "$target" ]] && continue
+                case "$fstype" in
+                    tmpfs|devtmpfs|proc|sysfs|cgroup*|pstore|debugfs|tracefs|securityfs|\
+                    configfs|fusectl|mqueue|hugetlbfs|autofs|binfmt_misc|overlay|squashfs|\
+                    nsfs|ramfs|bpf|efivarfs|rpc_pipefs|fuse.portal|fuse.gvfsd*) continue ;;
+                esac
+                case "$target" in
+                    /boot|/boot/*|/snap/*|/var/snap/*|/sys/*|/proc/*|/dev/*|/run/user/*|/var/lib/docker/*) continue ;;
+                esac
+                VOL_CACHE+=("${target}"$'\t'"${fstype}")
+            done < <(findmnt -rn -o TARGET,FSTYPE 2>/dev/null | awk '{t=$1; f=$2; if (!seen[t]++) print t "\t" f}')
+        elif [[ -r /proc/mounts ]]; then
+            while IFS=$'\t' read -r target fstype; do
+                [[ -z "$target" || ! -d "$target" ]] && continue
+                VOL_CACHE+=("${target}"$'\t'"${fstype}")
+            done < <(awk '
+                $3 !~ /^(tmpfs|devtmpfs|proc|sysfs|cgroup|pstore|debugfs|tracefs|securityfs|configfs|fusectl|mqueue|hugetlbfs|autofs|binfmt_misc|overlay|squashfs|nsfs|ramfs|bpf|efivarfs)$/ {
+                    gsub(/\\040/, " ", $2)
+                    if ($2 !~ /^\/(boot|snap|sys|proc|dev|run\/user)/ && !seen[$2]++) print $2 "\t" $3
+                }
+            ' /proc/mounts)
+        else
+            VOL_CACHE+=("/"$'\t'"root")
+            local v
+            for v in /Volumes/*; do
+                [[ -d "$v" ]] && VOL_CACHE+=("${v}"$'\t'"vol")
+            done
+        fi
+    }
+
+    _cda_human_age() {
+        local age=$(( $(date +%s) - $1 ))
+        if   (( age < 60 ));    then printf 'now'
+        elif (( age < 3600 ));  then printf '%dm' $(( age / 60 ))
+        elif (( age < 86400 )); then printf '%dh' $(( age / 3600 ))
+        else                         printf '%dd' $(( age / 86400 ))
+        fi
+    }
+
+    _cda_short_path() {
+        local p="$1"
+        if [[ "$p" == "$HOME" ]]; then
+            p="~"
+        elif [[ "$p" == "$HOME/"* ]]; then
+            p="~${p#"$HOME"}"
+        fi
+        printf '%s' "$p"
+    }
+
+    _cda_norm_path() {
+        local p="$1"
+        while [[ "$p" != "/" && "$p" == */ ]]; do
+            p="${p%/}"
+        done
+        printf '%s' "$p"
+    }
+
+    _cda_trunc_path() {
+        local p="$1" max="$2"
+        if (( ${#p} > max && max > 4 )); then
+            printf '…%s' "${p: -$((max - 1))}"
+        else
+            printf '%s' "$p"
+        fi
+    }
+
+    _cda_expand_tilde() {
+        local q="$1"
+        if [[ "$q" == "~" ]]; then
+            printf '%s' "$HOME"
+        elif [[ "$q" == "~/"* ]]; then
+            printf '%s%s' "$HOME" "${q#\~}"
+        else
+            printf '%s' "$q"
+        fi
+    }
+
+    _cda_is_fav() {
+        grep -Fxq -- "$1" "$CDA_FAV_FILE" 2>/dev/null
+    }
+
+    _cda_active_target() {
+        if (( sel >= 0 && sel < total_items )); then
+            printf '%s' "${ITEMS_PATH[$sel]}"
+        elif [[ -n "$query" ]]; then
+            local p
+            p=$(_cda_norm_path "$(_cda_expand_tilde "$query")")
+            [[ -d "$p" ]] && printf '%s' "$p"
+        fi
+    }
+
+    _cda_fill_from_sel() {
+        if (( sel >= 0 && sel < total_items )); then
+            query="$(_cda_short_path "${ITEMS_PATH[$sel]}")"
+            [[ "$query" != "/" && "$query" != */ ]] && query="${query}/"
+        fi
+    }
+
+    _cda_resync_sel() {
+        local target="$1" was_unselected="$2" i
+        if (( was_unselected )); then
+            sel=-1
+            return
+        fi
+        for (( i = 0; i < total_items; i++ )); do
+            if [[ "${ITEMS_PATH[$i]}" == "$target" ]]; then
+                sel=$i
+                return
+            fi
+        done
+    }
+
+    _cda_add_fav() {
+        local target="$1"
+        [[ -z "$target" || ! -d "$target" ]] && return
+        if _cda_is_fav "$target"; then
+            status_kind="info"
+            status_msg="Already in favorites: $(_cda_short_path "$target")"
+        else
+            printf '%s\n' "$target" >> "$CDA_FAV_FILE"
+            status_kind="ok"
+            status_msg="★ Added to favorites: $(_cda_short_path "$target")"
+        fi
+    }
+
+    _cda_rem_fav() {
+        local target="$1"
+        [[ -z "$target" ]] && return
+        if ! _cda_is_fav "$target"; then
+            status_kind="err"
+            status_msg="Not in favorites"
+            return
+        fi
+        local tmp="${CDA_FAV_FILE}.tmp.$$"
+        CDA_TARGET="$target" awk '$0 != ENVIRON["CDA_TARGET"]' "$CDA_FAV_FILE" > "$tmp" \
+            && mv -f "$tmp" "$CDA_FAV_FILE" || rm -f "$tmp"
+        status_kind="err"
+        status_msg="✕ Removed from favorites: $(_cda_short_path "$target")"
+    }
+
+    _cda_build_items() {
+        ITEMS_PATH=()
+        ITEMS_META=()
+        ITEMS_SEC=()
+        local now
+        now=$(date +%s)
+
+        if [[ -z "$list_query" ]]; then
+            SEC_NAMES=("Recommended" "Favorites" "Volumes")
+            SEC_ICONS=("◈" "★" "⛁")
+
+            local sc cnt ts p
+            while IFS=$'\t' read -r sc cnt ts p; do
+                [[ -z "$p" || ! -d "$p" ]] && continue
+                local meta="${cnt}× · $(_cda_human_age "$ts")"
+                _cda_is_fav "$p" && meta="★ ${meta}"
+                ITEMS_PATH+=("$p")
+                ITEMS_META+=("$meta")
+                ITEMS_SEC+=(0)
+            done < <(
+                CDA_NOW="$now" awk '
+                    BEGIN { FS = "\t"; OFS = "\t"; now = ENVIRON["CDA_NOW"] + 0 }
+                    NF >= 3 {
+                        age = now - ($2 + 0)
+                        w = (age < 3600) ? 4.0 : (age < 86400 ? 2.0 : (age < 604800 ? 1.0 : 0.5))
+                        boost = (age < 7200) ? 12.0 : 0.0
+                        score = ($1 + 0) * w + boost
+                        print score, $1, $2, $3
+                    }
+                ' "$CDA_HIST_FILE" | sort -t$'\t' -k1,1nr | head -n "$CDA_MAX_RECENTS"
+            )
+
+            while IFS= read -r p; do
+                [[ -z "$p" || ! -d "$p" ]] && continue
+                ITEMS_PATH+=("$p")
+                ITEMS_META+=("★")
+                ITEMS_SEC+=(1)
+            done < "$CDA_FAV_FILE"
+
+            local entry fstype
+            for entry in "${VOL_CACHE[@]}"; do
+                p="${entry%%$'\t'*}"
+                fstype="${entry#*$'\t'}"
+                ITEMS_PATH+=("$p")
+                ITEMS_META+=("$fstype")
+                ITEMS_SEC+=(2)
+            done
+        else
+            SEC_NAMES=("Visited Trees" "Directories")
+            SEC_ICONS=("◈" "▸")
+
+            local exp_q
+            exp_q=$(_cda_expand_tilde "$list_query")
+
+            local sc cnt ts p isf seen_list=$'\n'
+            while IFS=$'\t' read -r sc cnt ts p isf; do
+                [[ -z "$p" || ! -d "$p" ]] && continue
+                local meta=""
+                if (( cnt > 0 )); then
+                    meta="${cnt}× · $(_cda_human_age "$ts")"
+                fi
+                if [[ "$isf" == "1" ]]; then
+                    meta="${meta:+★ $meta}"
+                    [[ -z "$meta" ]] && meta="★ fav"
+                fi
+                ITEMS_PATH+=("$p")
+                ITEMS_META+=("$meta")
+                ITEMS_SEC+=(0)
+                seen_list+="${p}"$'\n'
+            done < <(
+                CDA_QUERY="$exp_q" CDA_NOW="$now" CDA_FAV="$CDA_FAV_FILE" awk '
+                    function match_score(path, cnt, ts, isf,    lp, pos, i, idx, bname, age, w, sc) {
+                        lp = tolower(path)
+                        if (length(lq) > 1 && substr(lq, length(lq), 1) == "/" && lp == substr(lq, 1, length(lq) - 1)) {
+                            return -1
+                        }
+                        pos = 1
+                        for (i = 1; i <= ntok; i++) {
+                            idx = index(substr(lp, pos), toks[i])
+                            if (idx == 0) return -1
+                            pos = pos + idx + length(toks[i]) - 1
+                        }
+                        age = (ts > 0) ? (now - ts) : 9999999
+                        w = (age < 3600) ? 4.0 : (age < 86400 ? 2.0 : (age < 604800 ? 1.0 : 0.5))
+                        sc = cnt * w + (age < 7200 ? 20.0 : 0.0) + (isf ? 10.0 : 0.0)
+                        if (index(lp, lq) == 1) sc += 50.0
+                        bname = lp
+                        sub(/^.*\//, "", bname)
+                        if (ntok > 0 && index(bname, toks[ntok]) > 0) sc += 25.0
+                        return sc
+                    }
+                    BEGIN {
+                        FS = "\t"; OFS = "\t"
+                        now = ENVIRON["CDA_NOW"] + 0
+                        lq = tolower(ENVIRON["CDA_QUERY"])
+                        favfile = ENVIRON["CDA_FAV"]
+                        raw = lq
+                        gsub(/^[/ ]+|[/ ]+$/, "", raw)
+                        ntok = split(raw, toks, /[/ ]+/)
+                    }
+                    FILENAME == favfile {
+                        if ($0 != "") fav[$0] = 1
+                        next
+                    }
+                    NF >= 3 {
+                        p = $3
+                        seen[p] = 1
+                        if (ntok == 0) next
+                        sc = match_score(p, $1 + 0, $2 + 0, (p in fav) ? 1 : 0)
+                        if (sc >= 0) print sc, $1, $2, p, (p in fav) ? 1 : 0
+                    }
+                    END {
+                        if (ntok > 0) {
+                            for (p in fav) {
+                                if (!(p in seen)) {
+                                    sc = match_score(p, 0, 0, 1)
+                                    if (sc >= 0) print sc, 0, 0, p, 1
+                                }
+                            }
+                        }
+                    }
+                ' "$CDA_FAV_FILE" "$CDA_HIST_FILE" | sort -t$'\t' -k1,1nr | head -n 6
+            )
+
+            local parent prefix cand clean count=0
+            local -a matches=()
+            shopt -s nullglob nocaseglob
+            if [[ "$exp_q" == */ ]]; then
+                parent="${exp_q%/}"
+                [[ -z "$parent" ]] && parent="/"
+                if [[ "$parent" == "/" ]]; then
+                    matches=( /*/ )
+                else
+                    matches=( "${parent}"/*/ )
+                fi
+            elif [[ "$exp_q" == */* ]]; then
+                parent="${exp_q%/*}"
+                prefix="${exp_q##*/}"
+                [[ -z "$parent" ]] && parent="/"
+                if [[ "$parent" == "/" ]]; then
+                    matches=( /"${prefix}"*/ )
+                else
+                    matches=( "${parent}/${prefix}"*/ )
+                fi
+            else
+                matches=( "${PWD}/${exp_q}"*/ )
+            fi
+            shopt -u nullglob nocaseglob
+
+            for cand in "${matches[@]}"; do
+                clean="${cand%/}"
+                [[ -z "$clean" ]] && clean="/"
+                [[ ! -d "$clean" ]] && continue
+                [[ "$seen_list" == *$'\n'"${clean}"$'\n'* ]] && continue
+                ITEMS_PATH+=("$clean")
+                ITEMS_META+=("dir")
+                ITEMS_SEC+=(1)
+                (( ++count >= 7 )) && break
+            done
+        fi
+
+        total_items=${#ITEMS_PATH[@]}
+        if (( total_items == 0 )); then
+            sel=-1
+        elif (( sel >= total_items )); then
+            sel=$(( total_items - 1 ))
+        elif (( sel < 0 )); then
+            sel=0
+        fi
+    }
+
+    _cda_cycle_section() {
+        (( total_items == 0 )) && return
+        if (( sel < 0 )); then
+            sel=0
+            return
+        fi
+        local num_secs=${#SEC_NAMES[@]}
+        local cur_sec=${ITEMS_SEC[$sel]}
+        local step next_sec i
+        for (( step = 1; step <= num_secs; step++ )); do
+            next_sec=$(( (cur_sec + step) % num_secs ))
+            for (( i = 0; i < total_items; i++ )); do
+                if (( ITEMS_SEC[i] == next_sec )); then
+                    sel=$i
+                    return
+                fi
+            done
+        done
+    }
+
+    _cda_render() {
+        local cols
+        cols=$(tput cols 2>/dev/null || echo "${COLUMNS:-80}")
+        (( cols < 44 )) && cols=44
+        local max_w=$(( cols - 4 ))
+
+        local active_sec=-1
+        (( sel >= 0 && total_items > 0 )) && active_sec=${ITEMS_SEC[$sel]}
+
+        local frame=$'\e[H'
+        local EL=$'\e[K'
+
+        # Top path entry box (brighter border when targeting typed path directly)
+        local box_col="${C_TEAL}"
+        local box_tag=""
+        if (( sel < 0 )) && [[ -n "$query" ]]; then
+            box_col="${C_HI}"
+            box_tag=" ↵ cd "
+        fi
+
+        local top_len=$(( max_w - 8 - ${#box_tag} ))
+        (( top_len < 4 )) && top_len=4
+        local top_bar="" bot_bar=""
+        printf -v top_bar '%*s' "$top_len" ''
+        top_bar="${top_bar// /─}"
+        printf -v bot_bar '%*s' "$(( max_w - 2 ))" ''
+        bot_bar="${bot_bar// /─}"
+
+        local shown_q="$query"
+        local max_q=$(( max_w - 8 ))
+        (( ${#shown_q} > max_q )) && shown_q="…${shown_q: -$((max_q - 1))}"
+
+        frame+="${box_col}╭─ ${C_HI}cda${C_RST}${box_col} ${top_bar}${C_HI}${box_tag}${C_RST}${EL}"$'\n'
+        frame+="${box_col}│ ${C_HI}❯${C_RST} ${C_MID}${shown_q}${C_HI}▏${C_RST}${EL}"$'\n'
+        frame+="${box_col}╰${bot_bar}${C_RST}${EL}"$'\n'
+        frame+="${EL}"$'\n'
+
+        # Sections
+        local s i num_secs=${#SEC_NAMES[@]}
+        local count_in_sec hdr_col sec_line pad_len meta_col
+        for (( s = 0; s < num_secs; s++ )); do
+            if (( s == active_sec )); then
+                hdr_col="${C_HI}"
+            else
+                hdr_col="${C_DIM}"
+            fi
+
+            local label="  ${SEC_ICONS[$s]} ${SEC_NAMES[$s]}  "
+            pad_len=$(( max_w - ${#label} ))
+            (( pad_len < 4 )) && pad_len=4
+            printf -v sec_line '%*s' "$pad_len" ''
+            sec_line="${sec_line// /─}"
+
+            frame+="${hdr_col}${label}${C_DIM}${sec_line}${C_RST}${EL}"$'\n'
+
+            count_in_sec=0
+            for (( i = 0; i < total_items; i++ )); do
+                (( ITEMS_SEC[i] != s )) && continue
+                (( ++count_in_sec ))
+
+                local short_p meta avail_w disp_p gap_len gap
+                short_p=$(_cda_short_path "${ITEMS_PATH[$i]}")
+                meta="${ITEMS_META[$i]}"
+                avail_w=$(( max_w - ${#meta} - 8 ))
+                (( avail_w < 16 )) && avail_w=16
+                disp_p=$(_cda_trunc_path "$short_p" "$avail_w")
+
+                gap_len=$(( max_w - 4 - ${#disp_p} - ${#meta} ))
+                (( gap_len < 2 )) && gap_len=2
+                printf -v gap '%*s' "$gap_len" ''
+
+                if (( i == sel )); then
+                    meta_col="${C_MID}"
+                    [[ "$meta" == ★* ]] && meta_col="${C_STAR}"
+                    frame+="  ${C_HI}❯ ${disp_p}${C_RST}${gap}${meta_col}${meta}${C_RST}${EL}"$'\n'
+                else
+                    meta_col="${C_DIM}"
+                    [[ "$meta" == ★* ]] && meta_col="${C_STAR}"
+                    frame+="    ${C_TXT}${disp_p}${C_RST}${gap}${meta_col}${meta}${C_RST}${EL}"$'\n'
+                fi
+            done
+
+            if (( count_in_sec == 0 )); then
+                frame+="    ${C_DIM}(none)${C_RST}${EL}"$'\n'
+            fi
+            frame+="${EL}"$'\n'
+        done
+
+        # Status line
+        if [[ -n "$status_msg" ]]; then
+            local scol="${C_MID}"
+            [[ "$status_kind" == "ok" ]]  && scol="${C_STAR}"
+            [[ "$status_kind" == "err" ]] && scol="${C_ERR}"
+            frame+="  ${scol}${status_msg}${C_RST}${EL}"$'\n'
+        else
+            frame+="${EL}"$'\n'
+        fi
+
+        # Keybind legend
+        frame+="  ${C_TEAL}Tab${C_DIM}/${C_TEAL}⇧Tab${C_DIM} fill  ·  ${C_TEAL}\\${C_DIM} section  ·  ${C_TEAL}↵${C_DIM} cd  ·  ${C_TEAL}^F${C_DIM} fav  ·  ${C_TEAL}^X${C_DIM} unfav  ·  ${C_TEAL}Esc${C_DIM} quit${C_RST}${EL}"$'\n'
+        frame+=$'\e[J'
+
+        printf '%s' "$frame" >/dev/tty
+    }
+
+    _cda_load_volumes
+    _cda_build_items
+
+    local key k1 k2 k3 chosen="" target was_unselected
+    while true; do
+        _cda_render
+        IFS= read -rsn1 key </dev/tty || break
+
+        # Escape sequences
+        if [[ "$key" == $'\x1b' ]]; then
+            if IFS= read -rsn1 -t 0.05 k1 </dev/tty; then
+                if [[ "$k1" == "[" ]]; then
+                    IFS= read -rsn1 -t 0.05 k2 </dev/tty
+                    case "$k2" in
+                        Z) # Shift+Tab -> cycle backward and fill path
+                            status_msg=""
+                            if (( total_items > 0 )); then
+                                if (( sel < 0 )); then
+                                    sel=$(( total_items - 1 ))
+                                else
+                                    sel=$(( (sel - 1 + total_items) % total_items ))
+                                fi
+                                _cda_fill_from_sel
+                            fi
+                            ;;
+                        3) # Delete -> remove favorite
+                            IFS= read -rsn1 -t 0.05 k3 </dev/tty
+                            if [[ "$k3" == "~" ]]; then
+                                target=$(_cda_active_target)
+                                if [[ -n "$target" ]]; then
+                                    was_unselected=$(( sel < 0 ? 1 : 0 ))
+                                    _cda_rem_fav "$target"
+                                    _cda_build_items
+                                    _cda_resync_sel "$target" "$was_unselected"
+                                fi
+                            fi
+                            ;;
+                        [0-9]) # Drain any other extended CSI sequence cleanly
+                            while IFS= read -rsn1 -t 0.02 k3 </dev/tty; do
+                                [[ "$k3" =~ [~A-Za-z] ]] && break
+                            done
+                            ;;
+                        *) # Ignore arrow keys (A/B/C/D) and other single-char CSI codes
+                            ;;
+                    esac
+                fi
+            else
+                # Plain Esc -> quit without cd
+                break
+            fi
+            continue
+        fi
+
+        case "$key" in
+            "") # Enter -> cd directly to highlighted item or typed directory
+                if (( sel >= 0 && sel < total_items )); then
+                    chosen="${ITEMS_PATH[$sel]}"
+                    break
+                else
+                    local literal
+                    literal=$(_cda_norm_path "$(_cda_expand_tilde "$query")")
+                    if [[ -n "$literal" && -d "$literal" ]]; then
+                        chosen="$literal"
+                        break
+                    else
+                        status_kind="err"
+                        status_msg="Directory not found: $query"
+                    fi
+                fi
+                ;;
+            $'\x09') # Tab -> cycle forward through items and fill path
+                status_msg=""
+                if (( total_items > 0 )); then
+                    if (( sel < 0 )); then
+                        sel=0
+                    else
+                        sel=$(( (sel + 1) % total_items ))
+                    fi
+                    _cda_fill_from_sel
+                fi
+                ;;
+            '\') # Cycle sections and fill path
+                status_msg=""
+                _cda_cycle_section
+                _cda_fill_from_sel
+                ;;
+            $'\x06') # Ctrl+F -> add active directory to favorites
+                target=$(_cda_active_target)
+                if [[ -n "$target" ]]; then
+                    was_unselected=$(( sel < 0 ? 1 : 0 ))
+                    _cda_add_fav "$target"
+                    _cda_build_items
+                    _cda_resync_sel "$target" "$was_unselected"
+                fi
+                ;;
+            $'\x18') # Ctrl+X -> remove active directory from favorites
+                target=$(_cda_active_target)
+                if [[ -n "$target" ]]; then
+                    was_unselected=$(( sel < 0 ? 1 : 0 ))
+                    _cda_rem_fav "$target"
+                    _cda_build_items
+                    _cda_resync_sel "$target" "$was_unselected"
+                fi
+                ;;
+            $'\x7f'|$'\x08') # Backspace
+                status_msg=""
+                if [[ -n "$query" ]]; then
+                    query="${query%?}"
+                    list_query="$query"
+                    sel=0
+                    _cda_build_items
+                fi
+                ;;
+            $'\x15') # Ctrl+U -> clear input
+                status_msg=""
+                query=""
+                list_query=""
+                sel=0
+                _cda_build_items
+                ;;
+            *) # Printable characters -> live filter & visited-tree suggestion
+                if [[ "$key" =~ [[:print:]] ]]; then
+                    status_msg=""
+                    if [[ "$key" == "/" && "$query" == */ ]]; then
+                        if [[ "$list_query" != "$query" ]]; then
+                            list_query="$query"
+                            sel=0
+                            _cda_build_items
+                        fi
+                    else
+                        query+="$key"
+                        list_query="$query"
+                        sel=0
+                        _cda_build_items
+                    fi
+                fi
+                ;;
+        esac
+    done
+
+    _cda_cleanup
+    trap - EXIT INT TERM
+    [[ -n "$chosen" ]] && printf '%s\n' "$chosen"
+}
+
+# -----------------------------------------------------------------------------
+# Main `cda` command
+# -----------------------------------------------------------------------------
+cda() {
+    if ! _cda_in_bashrc; then
+        _cda_prompt_bashrc
+        return 1
+    fi
+
+    if (( $# > 0 )); then
+        if [[ "$1" == "-" || -d "$1" ]]; then
+            builtin cd -- "$@" || return $?
+            _CDA_LAST_PWD="$PWD"
+            _cda_record "$PWD"
+            return 0
+        fi
+    fi
+
+    local target
+    target=$(_cda_tui "$*")
+    if [[ -n "$target" && -d "$target" ]]; then
+        builtin cd -- "$target" || return $?
+        _CDA_LAST_PWD="$PWD"
+        _cda_record "$PWD"
+    fi
+}
+
+# Attach automatic directory-change logging to PROMPT_COMMAND
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    if [[ " ${PROMPT_COMMAND[*]} " != *" _cda_prompt_hook "* ]]; then
+        PROMPT_COMMAND+=("_cda_prompt_hook")
+    fi
+elif [[ -z "${PROMPT_COMMAND:-}" ]]; then
+    PROMPT_COMMAND="_cda_prompt_hook"
+elif [[ "$PROMPT_COMMAND" != *"_cda_prompt_hook"* ]]; then
+    PROMPT_COMMAND="_cda_prompt_hook; ${PROMPT_COMMAND}"
+fi
