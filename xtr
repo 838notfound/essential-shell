@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Configurable thresholds via environment variables
+MAX_RATIO="${XTRACT_MAX_RATIO:-100}"               # Warn if ratio >= 100:1
+MIN_WARN_BYTES="${XTRACT_MIN_WARN_BYTES:-10485760}" # Ignore files extracting to < 10 MiB
+PROBE_CAP_BYTES=$((256 * 1024 * 1024))             # Max bytes to stream-probe for headerless formats (bzip2)
+
+usage() {
+    echo "Usage: $(basename "$0") <archive> [archive2 ...]"
+    echo "Env:   XTRACT_MAX_RATIO=100 XTRACT_MIN_WARN_BYTES=10485760"
+    exit 1
+}
+
+require_cmd() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "Error: Required tool '$1' is not installed." >&2
+        return 1
+    fi
+}
+
+get_file_size() {
+    stat -c%s "$1" 2>/dev/null || stat -f%z "$1"
+}
+
+format_bytes() {
+    awk -v b="$1" 'BEGIN {
+        split("B KiB MiB GiB TiB", u, " ")
+        i = 1
+        while (b >= 1024 && i < 5) { b /= 1024; i++ }
+        printf "%.2f %s", b, u[i]
+    }'
+}
+
+prompt_bomb_warning() {
+    local file="$1" comp="$2" uncomp="$3" ratio="$4" extra="${5:-}"
+    echo "WARNING: Possible archive bomb detected in '$file'!" >&2
+    echo "  Compressed size:   $(format_bytes "$comp")" >&2
+    echo "  Uncompressed size: ${extra}$(format_bytes "$uncomp")" >&2
+    echo "  Compression ratio: ${extra}${ratio}:1 (threshold: ${MAX_RATIO}:1)" >&2
+    read -r -p "Extract anyway? (y/N): " reply
+    [[ "$reply" =~ ^[Yy]$ ]]
+}
+
+check_ratio() {
+    local file="$1" comp="$2" uncomp="$3" capped="${4:-0}"
+
+    if (( comp <= 0 )); then
+        return 0
+    fi
+
+    if (( uncomp < 0 )); then
+        echo "WARNING: Could not determine uncompressed size for '$file' from headers." >&2
+        read -r -p "Extract without ratio check? (y/N): " reply
+        [[ "$reply" =~ ^[Yy]$ ]]
+        return $?
+    fi
+
+    local ratio
+    ratio=$(awk -v u="$uncomp" -v c="$comp" 'BEGIN { printf "%.1f", u / c }')
+
+    local is_high
+    is_high=$(awk -v r="$ratio" -v max="$MAX_RATIO" 'BEGIN { print (r >= max) ? 1 : 0 }')
+
+    if (( is_high == 1 && uncomp >= MIN_WARN_BYTES )); then
+        local prefix=""
+        (( capped == 1 )) && prefix=">= "
+        prompt_bomb_warning "$file" "$comp" "$uncomp" "$ratio" "$prefix"
+        return $?
+    fi
+    return 0
+}
+
+# Safely stream-probes formats without header sizes (e.g., bzip2) by stopping
+# immediately once the bomb threshold is crossed.
+probe_stream_size() {
+    local cmd="$1" file="$2" comp="$3"
+    local limit=$(( comp * MAX_RATIO ))
+    (( limit < MIN_WARN_BYTES )) && limit="$MIN_WARN_BYTES"
+
+    if (( limit > PROBE_CAP_BYTES )); then
+        echo "-1 0"
+        return
+    fi
+
+    local read_limit=$(( limit + 1 ))
+    local counted
+    counted=$( ( $cmd "$file" 2>/dev/null || true ) | head -c "$read_limit" | wc -c | tr -d ' ' )
+
+    if (( counted >= read_limit )); then
+        echo "$counted 1"
+    else
+        echo "$counted 0"
+    fi
+}
+
+extract_one() {
+    local file="$1"
+    if [[ ! -f "$file" ]]; then
+        echo "Error: File not found: $file" >&2
+        return 1
+    fi
+
+    local comp_size mime lower uncomp_size=-1 capped=0
+    comp_size=$(get_file_size "$file")
+    mime=$(file --mime-type -b "$file" 2>/dev/null || echo "unknown")
+    lower=$(printf '%s' "$file" | tr '[:upper:]' '[:lower:]')
+
+    case "$mime" in
+        application/zip)
+            require_cmd unzip || return 1
+            uncomp_size=$(unzip -lqq "$file" 2>/dev/null | awk '{sum += $1} END {printf "%.0f\n", sum+0}')
+            check_ratio "$file" "$comp_size" "$uncomp_size" || { echo "Skipped: $file"; return 0; }
+            unzip "$file"
+            ;;
+
+        application/x-7z-compressed)
+            require_cmd 7z || return 1
+            uncomp_size=$(7z l -slt "$file" 2>/dev/null | awk -F' = ' '/^Size = [0-9]+$/ {sum += $2} END {printf "%.0f\n", sum+0}')
+            check_ratio "$file" "$comp_size" "$uncomp_size" || { echo "Skipped: $file"; return 0; }
+            7z x "$file"
+            ;;
+
+        application/x-rar|application/vnd.rar)
+            if command -v unrar >/dev/null 2>&1; then
+                uncomp_size=$(unrar lt "$file" 2>/dev/null | awk '/^[[:space:]]*Size:[[:space:]]*[0-9]+/ {sum += $2} END {printf "%.0f\n", sum+0}')
+                check_ratio "$file" "$comp_size" "$uncomp_size" || { echo "Skipped: $file"; return 0; }
+                unrar x "$file"
+            elif command -v 7z >/dev/null 2>&1; then
+                uncomp_size=$(7z l -slt "$file" 2>/dev/null | awk -F' = ' '/^Size = [0-9]+$/ {sum += $2} END {printf "%.0f\n", sum+0}')
+                check_ratio "$file" "$comp_size" "$uncomp_size" || { echo "Skipped: $file"; return 0; }
+                7z x "$file"
+            else
+                echo "Error: Install 'unrar' or '7z' to extract RAR archives." >&2
+                return 1
+            fi
+            ;;
+
+        application/gzip|application/x-gzip)
+            require_cmd gzip || return 1
+            uncomp_size=$(gzip -l "$file" 2>/dev/null | awk 'NR==2 {printf "%.0f\n", $2}')
+            check_ratio "$file" "$comp_size" "$uncomp_size" || { echo "Skipped: $file"; return 0; }
+            if [[ "$lower" == *.tar.gz || "$lower" == *.tgz ]]; then
+                tar -xzvf "$file"
+            else
+                gzip -dkv "$file"
+            fi
+            ;;
+
+        application/x-bzip2)
+            require_cmd bzip2 || return 1
+            read -r uncomp_size capped <<< "$(probe_stream_size "bzip2 -dc" "$file" "$comp_size")"
+            check_ratio "$file" "$comp_size" "$uncomp_size" "$capped" || { echo "Skipped: $file"; return 0; }
+            if [[ "$lower" == *.tar.bz2 || "$lower" == *.tbz2 ]]; then
+                tar -xjvf "$file"
+            else
+                bzip2 -dkv "$file"
+            fi
+            ;;
+
+        application/x-xz)
+            require_cmd xz || return 1
+            uncomp_size=$(xz --robot -l "$file" 2>/dev/null | awk '$1 == "totals" {printf "%.0f\n", $5}')
+            check_ratio "$file" "$comp_size" "$uncomp_size" || { echo "Skipped: $file"; return 0; }
+            if [[ "$lower" == *.tar.xz || "$lower" == *.txz ]]; then
+                tar -xJvf "$file"
+            else
+                xz -dkv "$file"
+            fi
+            ;;
+
+        application/zstd)
+            require_cmd zstd || return 1
+            uncomp_size=$(zstd -lv "$file" 2>/dev/null | sed -n 's/.*Decompressed Size:.*(\([0-9]*\) B).*/\1/p' | head -n1)
+            if [[ -z "$uncomp_size" ]]; then
+                read -r uncomp_size capped <<< "$(probe_stream_size "zstd -dc" "$file" "$comp_size")"
+            fi
+            check_ratio "$file" "$comp_size" "$uncomp_size" "$capped" || { echo "Skipped: $file"; return 0; }
+            if [[ "$lower" == *.tar.zst || "$lower" == *.tzst ]]; then
+                tar --zstd -xvf "$file"
+            else
+                zstd -dkv "$file"
+            fi
+            ;;
+
+        application/x-tar)
+            require_cmd tar || return 1
+            tar -xvf "$file"
+            ;;
+
+        *)
+            echo "Error: Unsupported archive format '$mime' for '$file'." >&2
+            return 1
+            ;;
+    esac
+}
+
+(( $# < 1 )) && usage
+
+for archive in "$@"; do
+    extract_one "$archive"
+done

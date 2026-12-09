@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# ~/.local/bin/dorn
+# Executable guard + shell function (source in ~/.bashrc so `cd` persists).
+
+dorn() {
+    local force_dir=false
+
+    if [[ "$1" == "-d" ]]; then
+        force_dir=true
+        shift
+    fi
+
+    if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+        echo "Usage: dorn [-d] <path>"
+        echo "  Folder (existing, trailing '/', or -d): creates tree and cds into it"
+        echo "  File   (existing or with extension):    creates parent tree + file and opens it"
+        echo "  Extensionless new path (no '/'):        prompts [Y/n] (Y=folder, n=file in editor)"
+        return 0
+    fi
+
+    if [[ $# -eq 0 ]]; then
+        echo "dorn: missing path argument (run 'dorn --help' for usage)" >&2
+        return 1
+    fi
+
+    local target="$1"
+
+    # 1. Existing directory, trailing slash, or -d flag -> folder
+    if [[ -d "$target" || "$target" == */ || "$force_dir" == true ]]; then
+        mkdir -p -- "$target" || return 1
+        cd -- "$target" || return 1
+        return 0
+    fi
+
+    # 2. Existing file -> open in default app
+    if [[ -e "$target" ]]; then
+        _dorn_open_default "$target"
+        return $?
+    fi
+
+    # 3. New path without trailing slash: check if basename has an extension
+    local base
+    base="$(basename -- "$target")"
+
+    if [[ "$base" != ?*.* ]]; then
+        local reply
+        read -r -p "'$target' has no extension or trailing '/'. Create as folder? [Y/n] " reply
+        case "$reply" in
+            ""|[Yy]|[Yy][Ee][Ss])
+                mkdir -p -- "$target" || return 1
+                cd -- "$target" || return 1
+                return 0
+                ;;
+            [Nn]|[Nn][Oo])
+                _dorn_create_file "$target" || return 1
+                _dorn_open_editor "$target"
+                return $?
+                ;;
+            *)
+                echo "dorn: aborted." >&2
+                return 1
+                ;;
+        esac
+    fi
+
+    # 4. New file with extension -> create tree + file and open in default app
+    _dorn_create_file "$target" || return 1
+    _dorn_open_default "$target"
+}
+
+_dorn_create_file() {
+    local target="$1"
+    local parent_dir
+    parent_dir="$(dirname -- "$target")"
+
+    if [[ ! -d "$parent_dir" ]]; then
+        mkdir -p -- "$parent_dir" || return 1
+    fi
+
+    touch -- "$target" || return 1
+}
+
+_dorn_open_editor() {
+    local target="$1"
+    local editor="${EDITOR:-${VISUAL:-}}"
+
+    if [[ -z "$editor" ]]; then
+        if command -v nano >/dev/null 2>&1; then
+            editor="nano"
+        else
+            editor="vi"
+        fi
+    fi
+
+    "$editor" "$target"
+}
+
+_dorn_open_default() {
+    local target="$1"
+
+    if command -v xdg-open >/dev/null 2>&1; then
+        (nohup xdg-open "$target" >/dev/null 2>&1 </dev/null &)
+    elif command -v open >/dev/null 2>&1; then
+        open "$target"
+    elif command -v wslview >/dev/null 2>&1; then
+        wslview "$target"
+    else
+        _dorn_open_editor "$target"
+    fi
+}
+
+# Runs only when executed directly as a binary instead of sourced in ~/.bashrc
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    _dorn_self="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename -- "${BASH_SOURCE[0]}")"
+    _dorn_bashrc="$HOME/.bashrc"
+    _dorn_display_path="${_dorn_self/#$HOME/\$HOME}"
+
+    if [[ -f "$_dorn_bashrc" ]] && grep -Eq '^[[:space:]]*(source|\.)[[:space:]].*dorn([[:space:]"'\'']|$)' "$_dorn_bashrc"; then
+        echo "dorn is already in $_dorn_bashrc, but not loaded in this shell yet." >&2
+        echo "Reload it with:" >&2
+        echo "  source ~/.bashrc" >&2
+    else
+        echo "dorn must be sourced in ~/.bashrc so it can 'cd' in your current shell." >&2
+        echo "Add and activate it with:" >&2
+        echo "  echo 'source \"$_dorn_display_path\"' >> ~/.bashrc && source ~/.bashrc" >&2
+    fi
+    exit 1
+fi
