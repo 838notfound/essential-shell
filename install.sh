@@ -1,3 +1,4 @@
+mkdir ~/.local/bin/
 cp ./* ~/.local/bin/
 
 chmod +x ~/.local/bin/cda
