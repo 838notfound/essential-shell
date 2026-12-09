@@ -10,3 +10,4 @@ grep -qxF -- 'source ~/.local/bin/cda' ~/.bashrc 2>/dev/null || echo 'source ~/.
 grep -qxF -- 'source ~/.local/bin/dorn' ~/.bashrc 2>/dev/null || echo 'source ~/.local/bin/dorn' >> ~/.bashrc
 
 rm -rf ~/.local/bin/install.sh
+rm -rf ~/.local/bin/README.md
