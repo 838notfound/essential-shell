@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# ~/.local/bin/lsa
+# Fast, colorized file & folder lister with parallel sizing and inline scrolling.
+
+set -o pipefail
+
+FULL_SIZE=false
+SHOW_HIDDEN=true
+NO_SCROLL=false
+PAGE_SIZE=10
+DIR_TIMEOUT="0.05"
+TOTAL_TIMEOUT="0.12"
+TARGET="."
+
+usage() {
+    cat <<'EOF'
+Usage: lsa [options] [path]
+  -a, --all            Print all entries at once (disable scrolling view)
+  -f, --full           Calculate all folder sizes (parallel, no timeout)
+  -t, --timeout <sec>  Per-folder timeout in seconds (default: 0.05)
+  -H, --no-hidden      Hide dotfiles and hidden folders
+  -h, --help           Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -a|--all)       NO_SCROLL=true; shift ;;
+        -f|--full)      FULL_SIZE=true; shift ;;
+        -t|--timeout)
+            DIR_TIMEOUT="${2:-}"
+            [[ -z "$DIR_TIMEOUT" ]] && { echo "lsa: --timeout requires a value" >&2; exit 1; }
+            TOTAL_TIMEOUT=""
+            shift 2
+            ;;
+        -H|--no-hidden) SHOW_HIDDEN=false; shift ;;
+        -h|--help)      usage; exit 0 ;;
+        --)             shift; break ;;
+        -*)             echo "lsa: unknown option '$1' (run 'lsa --help' for usage)" >&2; exit 1 ;;
+        *)              TARGET="$1"; shift ;;
+    esac
+done
+
+if [[ ! -e "$TARGET" && ! -L "$TARGET" ]]; then
+    echo "lsa: cannot access '$TARGET': No such file or directory" >&2
+    exit 1
+fi
+
+# Colors (disabled when piped/redirected)
+if [[ -t 1 ]]; then
+    C_RESET=$'\033[0m'
+    C_DIM=$'\033[2m'
+    C_DIR=$'\033[1;34m'        # Bold blue
+    C_DIR_HID=$'\033[94m'      # Bright blue (hidden folders)
+    C_FILE=$'\033[0m'          # Default
+    C_FILE_HID=$'\033[33m'     # Yellow (hidden files)
+    C_EXEC=$'\033[1;32m'       # Bold green
+    C_LINK=$'\033[36m'         # Cyan
+    C_BROKEN=$'\033[1;31m'     # Bold red
+    C_ARCHIVE=$'\033[31m'      # Red
+    C_MEDIA=$'\033[35m'        # Magenta
+    C_SZ_SMALL=$'\033[2;37m'   # Dim white (B / K)
+    C_SZ_MED=$'\033[33m'       # Yellow (M)
+    C_SZ_BIG=$'\033[1;31m'     # Bold red (G / T)
+else
+    C_RESET="" C_DIM="" C_DIR="" C_DIR_HID="" C_FILE="" C_FILE_HID=""
+    C_EXEC="" C_LINK="" C_BROKEN="" C_ARCHIVE="" C_MEDIA=""
+    C_SZ_SMALL="" C_SZ_MED="" C_SZ_BIG=""
+fi
+
+TIMEOUT_BIN=""
+command -v timeout >/dev/null 2>&1 && TIMEOUT_BIN="timeout"
+[[ -z "$TIMEOUT_BIN" ]] && command -v gtimeout >/dev/null 2>&1 && TIMEOUT_BIN="gtimeout"
+
+# Pure-Bash byte formatter (zero forks)
+_fmt_bytes() {
+    local b="$1"
+    if (( b >= 1099511627776 )); then
+        printf -v _SZ "%d.%dT" $((b / 1099511627776)) $(( (b % 1099511627776) * 10 / 1099511627776 ))
+    elif (( b >= 1073741824 )); then
+        printf -v _SZ "%d.%dG" $((b / 1073741824)) $(( (b % 1073741824) * 10 / 1073741824 ))
+    elif (( b >= 1048576 )); then
+        printf -v _SZ "%dM" $(( (b + 524288) / 1048576 ))
+    elif (( b >= 1024 )); then
+        printf -v _SZ "%dK" $(( (b + 512) / 1024 ))
+    else
+        printf -v _SZ "%dB" "$b"
+    fi
+}
+
+_sz_color() {
+    case "$1" in
+        *T|*G)   _SC="$C_SZ_BIG" ;;
+        *M)      _SC="$C_SZ_MED" ;;
+        "~"|"?") _SC="$C_DIM" ;;
+        *)       _SC="$C_SZ_SMALL" ;;
+    esac
+}
+
+# Gather entries
+if [[ -d "$TARGET" && ! -L "$TARGET" ]]; then
+    shopt -s nullglob
+    [[ "$SHOW_HIDDEN" == true ]] && shopt -s dotglob
+    prefix="${TARGET%/}/"
+    entries=("${prefix}"*)
+    if (( ${#entries[@]} == 0 )); then
+        printf "%b(empty directory)%b\n" "$C_DIM" "$C_RESET"
+        exit 0
+    fi
+else
+    entries=("$TARGET")
+fi
+
+# 1. Single batched `stat` call for ALL entries (1 fork total)
+declare -A F_SIZE F_MODE
+dirs=()
+files=()
+
+if stat --printf='' "$TARGET" >/dev/null 2>&1; then
+    while IFS=$'\t' read -r -d '' sz mode path; do
+        F_SIZE["$path"]="$sz"
+        F_MODE["$path"]="$mode"
+        if (( (0x$mode & 0xF000) == 0x4000 )); then
+            dirs+=("$path")
+        else
+            files+=("$path")
+        fi
+    done < <(stat --printf='%s\t%f\t%n\0' -- "${entries[@]}" 2>/dev/null)
+else
+    while IFS=$'\t' read -r sz mode path; do
+        F_SIZE["$path"]="$sz"
+        F_MODE["$path"]="$mode"
+        if (( (0x$mode & 0xF000) == 0x4000 )); then
+            dirs+=("$path")
+        else
+            files+=("$path")
+        fi
+    done < <(stat -f $'%z\t%Xp\t%N' -- "${entries[@]}" 2>/dev/null)
+fi
+
+# 2. Parallel folder sizing (capped at TOTAL_TIMEOUT unless -f is passed)
+declare -A DIR_SIZES
+if (( ${#dirs[@]} > 0 )); then
+    if [[ "$FULL_SIZE" == true || -z "$TIMEOUT_BIN" ]]; then
+        while IFS=$'\t' read -r sz p; do
+            [[ -n "$p" ]] && DIR_SIZES["$p"]="${sz// /}"
+        done < <(printf '%s\0' "${dirs[@]}" | xargs -0 -P 8 -n 1 du -sh -- 2>/dev/null)
+    elif [[ -n "$TOTAL_TIMEOUT" ]]; then
+        while IFS=$'\t' read -r sz p; do
+            [[ -n "$p" ]] && DIR_SIZES["$p"]="${sz// /}"
+        done < <(printf '%s\0' "${dirs[@]}" | "$TIMEOUT_BIN" "$TOTAL_TIMEOUT" xargs -0 -P 8 -n 1 "$TIMEOUT_BIN" "$DIR_TIMEOUT" du -sh -- 2>/dev/null)
+    else
+        while IFS=$'\t' read -r sz p; do
+            [[ -n "$p" ]] && DIR_SIZES["$p"]="${sz// /}"
+        done < <(printf '%s\0' "${dirs[@]}" | xargs -0 -P 8 -n 1 "$TIMEOUT_BIN" "$DIR_TIMEOUT" du -sh -- 2>/dev/null)
+    fi
+fi
+
+# 3. Compute dynamic NAME column width (pure Bash, capped at 50)
+col_w=16
+for path in "${dirs[@]}"; do
+    len=$(( ${#path} - ${#path%/*} ))
+    [[ "$path" != */* ]] && len=$(( ${#path} + 1 ))
+    (( len > col_w )) && col_w=$len
+done
+for path in "${files[@]}"; do
+    name="${path##*/}"
+    len=${#name}
+    mode="0x${F_MODE[$path]:-0}"
+    (( (mode & 0xF000) != 0xA000 && (mode & 0x0111) )) && (( len++ ))
+    (( len > col_w )) && col_w=$len
+done
+(( col_w > 50 )) && col_w=50
+
+# 4. Pre-render header and all rows into an array
+printf -v _dashes '%*s' "$col_w" ""
+_dashes="${_dashes// /─}"
+printf -v HDR_1 "%b%-*s  %7s%b" "$C_DIM" "$col_w" "NAME" "SIZE" "$C_RESET"
+printf -v HDR_2 "%b%s  %7s%b" "$C_DIM" "$_dashes" "───────" "$C_RESET"
+
+ROWS=()
+SKIPPED_ANY=false
+
+for path in "${dirs[@]}"; do
+    disp="${path##*/}/"
+    if [[ -n "${DIR_SIZES[$path]:-}" ]]; then
+        _SZ="${DIR_SIZES[$path]/.0/}"
+    else
+        _SZ="~"
+        SKIPPED_ANY=true
+    fi
+    _sz_color "$_SZ"
+    [[ "$disp" == .* ]] && color="$C_DIR_HID" || color="$C_DIR"
+    pad=$(( col_w - ${#disp} ))
+    (( pad < 0 )) && pad=0
+    printf -v _line "%b%s%b%*s  %b%7s%b" \
+        "$color" "$disp" "$C_RESET" "$pad" "" "$_SC" "$_SZ" "$C_RESET"
+    ROWS+=("$_line")
+done
+
+for path in "${files[@]}"; do
+    name="${path##*/}"
+    mode="0x${F_MODE[$path]:-0}"
+    ftype=$(( mode & 0xF000 ))
+    _fmt_bytes "${F_SIZE[$path]:-0}"
+    _sz_color "$_SZ"
+
+    color="$C_FILE"
+    disp="$name"
+    extra=""
+
+    if (( ftype == 0xA000 )); then
+        link_target="$(readlink -- "$path" 2>/dev/null)"
+        if [[ -e "$path" ]]; then
+            color="$C_LINK"
+            extra="  ${C_DIM}-> ${link_target}${C_RESET}"
+        else
+            color="$C_BROKEN"
+            extra="  ${C_BROKEN}-> ${link_target} (broken)${C_RESET}"
+        fi
+    elif [[ "$name" == .* ]]; then
+        color="$C_FILE_HID"
+    elif (( mode & 0x0111 )); then
+        color="$C_EXEC"
+        disp="${name}*"
+    else
+        case "${name,,}" in
+            *.zip|*.tar|*.gz|*.tgz|*.bz2|*.xz|*.zst|*.7z|*.rar|*.deb|*.rpm) color="$C_ARCHIVE" ;;
+            *.png|*.jpg|*.jpeg|*.gif|*.webp|*.svg|*.mp4|*.mkv|*.mov|*.mp3|*.wav|*.flac) color="$C_MEDIA" ;;
+        esac
+    fi
+
+    pad=$(( col_w - ${#disp} ))
+    (( pad < 0 )) && pad=0
+    printf -v _line "%b%s%b%*s  %b%7s%b%b" \
+        "$color" "$disp" "$C_RESET" "$pad" "" "$_SC" "$_SZ" "$C_RESET" "$extra"
+    ROWS+=("$_line")
+done
+
+TOTAL=${#ROWS[@]}
+
+# 5. Full output mode (<= PAGE_SIZE entries, -a flag, or non-interactive pipe)
+if [[ "$NO_SCROLL" == true || ! -t 1 || ! -t 0 || $TOTAL -le $PAGE_SIZE ]]; then
+    OUT="${HDR_1}"$'\n'"${HDR_2}"$'\n'
+    for line in "${ROWS[@]}"; do
+        OUT+="${line}"$'\n'
+    done
+    if [[ "$SKIPPED_ANY" == true ]]; then
+        printf -v _ftr "\n%b~ skipped (timed out) — run 'lsa -f' for full folder sizes%b\n" "$C_DIM" "$C_RESET"
+        OUT+="$_ftr"
+    fi
+    printf '%s' "$OUT"
+    exit 0
+fi
+
+# 6. Inline interactive scrolling viewport (> PAGE_SIZE entries)
+term_lines="${LINES:-$(tput lines 2>/dev/null || echo 24)}"
+win=$PAGE_SIZE
+(( term_lines - 5 < win )) && win=$(( term_lines - 5 ))
+(( win < 3 )) && win=3
+
+offset=0
+max_offset=$(( TOTAL - win ))
+block_height=$(( win + 3 ))  # 2 header lines + win rows + 1 footer line
+
+_cleanup_tty() {
+    printf '\033[?7h\033[?25h'
+}
+trap _cleanup_tty EXIT INT TERM
+
+# Hide cursor and disable line wrap so each row stays strictly 1 line tall
+printf '\033[?25l\033[?7l'
+
+_draw_frame() {
+    local is_redraw="$1"
+    local frame=""
+    [[ "$is_redraw" == true ]] && frame+=$'\033['"${block_height}"'A'
+
+    frame+="${HDR_1}"$'\033[K\n'"${HDR_2}"$'\033[K\n'
+
+    local i end=$(( offset + win ))
+    for (( i = offset; i < end; i++ )); do
+        frame+="${ROWS[$i]}"$'\033[K\n'
+    done
+
+    local first=$(( offset + 1 ))
+    local last=$end
+    local hint=""
+    [[ "$SKIPPED_ANY" == true ]] && hint=" • ~ timed out (-f)"
+    printf -v _bar "%b%d-%d of %d  [↑/↓ scroll • PgUp/PgDn • q quit • -a all%s]%b\033[K\n" \
+        "$C_DIM" "$first" "$last" "$TOTAL" "$hint" "$C_RESET"
+    frame+="$_bar"
+
+    printf '%s' "$frame"
+}
+
+_draw_frame false
+
+while true; do
+    IFS= read -rsn1 key || break
+
+    if [[ "$key" == $'\x1b' ]]; then
+        IFS= read -rsn2 -t 0.02 seq || true
+        case "$seq" in
+            "")   break ;;                                  # Esc
+            "[A") (( offset > 0 )) && (( offset-- )) ;;     # Up
+            "[B") (( offset < max_offset )) && (( offset++ )) ;; # Down
+            "[H") offset=0 ;;                               # Home
+            "[F") offset=$max_offset ;;                     # End
+            "[5")                                           # Page Up
+                IFS= read -rsn1 -t 0.01 _ || true
+                (( offset -= win ))
+                (( offset < 0 )) && offset=0
+                ;;
+            "[6")                                           # Page Down
+                IFS= read -rsn1 -t 0.01 _ || true
+                (( offset += win ))
+                (( offset > max_offset )) && offset=$max_offset
+                ;;
+            *) continue ;;
+        esac
+    else
+        case "$key" in
+            k) (( offset > 0 )) && (( offset-- )) ;;
+            j) (( offset < max_offset )) && (( offset++ )) ;;
+            u|b)
+                (( offset -= win ))
+                (( offset < 0 )) && offset=0
+                ;;
+            d|" ")
+                (( offset += win ))
+                (( offset > max_offset )) && offset=$max_offset
+                ;;
+            g) offset=0 ;;
+            G) offset=$max_offset ;;
+            q|"") break ;;                                  # q or Enter
+            *) continue ;;
+        esac
+    fi
+
+    _draw_frame true
+done
+
+# Replace interactive footer with a clean summary line on exit
+printf '\033[1A\033[K%b%d entries (run '\''lsa -a'\'' for full list)%b\n' "$C_DIM" "$TOTAL" "$C_RESET"
